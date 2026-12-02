@@ -765,19 +765,38 @@ struct DraggedTab {
     group_color: Option<u32>,
 }
 
+#[derive(Clone)]
+struct DraggedGroup {
+    id: u64,
+    name: SharedString,
+    color: u32,
+    count: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabDropTarget {
     ReorderBefore(u64),
     ReorderAfter(u64),
+    ReorderBeforeGroup(u64),
+    ReorderAfterGroup(u64),
     GroupWithTab(u64),
     AddToGroup(u64),
     MoveToEndUngrouped,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupDropTarget {
+    BeforeTab(u64),
+    AfterTab(u64),
+    BeforeGroup(u64),
+    AfterGroup(u64),
+    End,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum TabZoneKind {
-    GroupBadge(u64),
-    Tab(u64, Option<u64>, bool),
+    GroupBadge(u64, bool),
+    Tab(u64, Option<u64>, bool, bool),
     EmptyStrip,
 }
 
@@ -846,8 +865,21 @@ fn ensure_group_contiguous(tabs: &mut Vec<Tab>, active_tab: &mut usize, group_id
     }
 }
 
+fn sync_group_order(tabs: &[Tab], groups: &mut Vec<TabGroup>) {
+    let mut ordered_gids = Vec::new();
+    for t in tabs {
+        if let Some(g) = t.meta.group_id {
+            if !ordered_gids.contains(&g) {
+                ordered_gids.push(g);
+            }
+        }
+    }
+    groups.sort_by_key(|g| ordered_gids.iter().position(|&id| id == g.id).unwrap_or(usize::MAX));
+}
+
 fn prune_empty_groups(tabs: &[Tab], groups: &mut Vec<TabGroup>) {
     groups.retain(|g| tabs.iter().any(|t| t.meta.group_id == Some(g.id)));
+    sync_group_order(tabs, groups);
 }
 
 fn apply_tab_drop(
@@ -959,6 +991,25 @@ fn apply_tab_drop(
             restore_active(tabs, active_tab);
             true
         }
+        TabDropTarget::ReorderBeforeGroup(gid) | TabDropTarget::ReorderAfterGroup(gid) => {
+            if drag_pinned {
+                return false;
+            }
+            let before = matches!(target, TabDropTarget::ReorderBeforeGroup(_));
+            let mut dragged = tabs.remove(drag_idx);
+            dragged.meta.group_id = None;
+            let insert_at = if before {
+                tabs.iter().position(|t| t.meta.group_id == Some(gid)).unwrap_or(tabs.len())
+            } else {
+                tabs.iter().rposition(|t| t.meta.group_id == Some(gid)).map(|i| i + 1).unwrap_or(tabs.len())
+            };
+            let pinned_end = tabs.iter().position(|t| !t.pinned).unwrap_or(tabs.len());
+            let insert_at = insert_at.max(pinned_end).min(tabs.len());
+            tabs.insert(insert_at, dragged);
+            prune_empty_groups(tabs, groups);
+            restore_active(tabs, active_tab);
+            true
+        }
         TabDropTarget::MoveToEndUngrouped => {
             if drag_pinned {
                 return false;
@@ -971,6 +1022,53 @@ fn apply_tab_drop(
             true
         }
     }
+}
+
+fn apply_group_drop(
+    tabs: &mut Vec<Tab>,
+    groups: &mut Vec<TabGroup>,
+    active_tab: &mut usize,
+    dragged_gid: u64,
+    target: GroupDropTarget,
+) -> bool {
+    if !groups.iter().any(|g| g.id == dragged_gid) || !tabs.iter().any(|t| t.meta.group_id == Some(dragged_gid)) {
+        return false;
+    }
+    let active_id = tabs.get(*active_tab).map(|t| t.id);
+    let mut moved = Vec::new();
+    let mut i = 0;
+    while i < tabs.len() {
+        if tabs[i].meta.group_id == Some(dragged_gid) {
+            moved.push(tabs.remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    let first_unpinned = tabs.iter().position(|t| !t.pinned).unwrap_or(tabs.len());
+    let mut insert_at = match target {
+        GroupDropTarget::BeforeTab(tid) => tabs.iter().position(|t| t.id == tid).unwrap_or(tabs.len()),
+        GroupDropTarget::AfterTab(tid) => tabs.iter().position(|t| t.id == tid).map(|i| i + 1).unwrap_or(tabs.len()),
+        GroupDropTarget::BeforeGroup(gid) => tabs.iter().position(|t| t.meta.group_id == Some(gid)).unwrap_or(tabs.len()),
+        GroupDropTarget::AfterGroup(gid) => tabs.iter().rposition(|t| t.meta.group_id == Some(gid)).map(|i| i + 1).unwrap_or(tabs.len()),
+        GroupDropTarget::End => tabs.len(),
+    };
+    insert_at = insert_at.max(first_unpinned).min(tabs.len());
+    if let Some(split_gid) = tabs.get(insert_at).and_then(|t| t.meta.group_id) {
+        if insert_at > 0 && tabs[insert_at - 1].meta.group_id == Some(split_gid) {
+            if let Some(end) = tabs.iter().rposition(|t| t.meta.group_id == Some(split_gid)) {
+                insert_at = end + 1;
+            }
+        }
+    }
+    tabs.splice(insert_at..insert_at, moved);
+    sync_group_order(tabs, groups);
+
+    if let Some(id) = active_id {
+        if let Some(idx) = tabs.iter().position(|t| t.id == id) {
+            *active_tab = idx;
+        }
+    }
+    true
 }
 
 /// At most this many tabs; more would only hold pages nobody looks at.
@@ -1183,6 +1281,7 @@ pub struct AppView {
     next_tab_id: u64,
     next_group_id: u64,
     tab_drag_target: Option<TabDropTarget>,
+    group_drag_target: Option<GroupDropTarget>,
     tab_drop_zones: std::rc::Rc<std::cell::RefCell<Vec<TabDropZone>>>,
     independent_tab_playback: bool,
     pub route: Route,
@@ -1559,6 +1658,7 @@ impl AppView {
             next_tab_id,
             next_group_id,
             tab_drag_target: None,
+            group_drag_target: None,
             tab_drop_zones: Default::default(),
             independent_tab_playback,
             had_mini_video: false,
@@ -2571,13 +2671,24 @@ impl AppView {
     }
 
     fn update_tab_drag_target(&mut self, pos: Point<Pixels>, dragged_id: u64, cx: &mut Context<Self>) {
+        let dragged_gid = self.tabs.iter().find(|t| t.id == dragged_id).and_then(|t| t.meta.group_id);
         let next = self.tab_drop_zones.borrow().iter().find_map(|zone| {
             if !zone.bounds.contains(&pos) {
                 return None;
             }
             match zone.kind {
-                TabZoneKind::GroupBadge(gid) => Some(TabDropTarget::AddToGroup(gid)),
-                TabZoneKind::Tab(id, gid, pinned) => {
+                TabZoneKind::GroupBadge(gid, collapsed) => {
+                    let w = f32::from(zone.bounds.size.width).max(1.0);
+                    let rel = (f32::from(pos.x) - f32::from(zone.bounds.origin.x)) / w;
+                    if rel < 0.25 {
+                        Some(TabDropTarget::ReorderBeforeGroup(gid))
+                    } else if collapsed && rel > 0.75 {
+                        Some(TabDropTarget::ReorderAfterGroup(gid))
+                    } else {
+                        Some(TabDropTarget::AddToGroup(gid))
+                    }
+                }
+                TabZoneKind::Tab(id, gid, pinned, is_last_in_group) => {
                     if id == dragged_id {
                         return None;
                     }
@@ -2588,7 +2699,11 @@ impl AppView {
                     } else if rel < 0.22 {
                         Some(TabDropTarget::ReorderBefore(id))
                     } else if rel > 0.78 {
-                        Some(TabDropTarget::ReorderAfter(id))
+                        if let Some(g) = gid.filter(|_| is_last_in_group && dragged_gid != gid) {
+                            Some(TabDropTarget::ReorderAfterGroup(g))
+                        } else {
+                            Some(TabDropTarget::ReorderAfter(id))
+                        }
                     } else if let Some(g) = gid {
                         Some(TabDropTarget::AddToGroup(g))
                     } else {
@@ -2600,6 +2715,42 @@ impl AppView {
         });
         if next != self.tab_drag_target {
             self.tab_drag_target = next;
+            cx.notify();
+        }
+    }
+
+    fn update_group_drag_target(&mut self, pos: Point<Pixels>, dragged_gid: u64, cx: &mut Context<Self>) {
+        let next = self.tab_drop_zones.borrow().iter().find_map(|zone| {
+            if !zone.bounds.contains(&pos) {
+                return None;
+            }
+            let w = f32::from(zone.bounds.size.width).max(1.0);
+            let rel = (f32::from(pos.x) - f32::from(zone.bounds.origin.x)) / w;
+            match zone.kind {
+                TabZoneKind::GroupBadge(gid, _) => {
+                    if gid == dragged_gid {
+                        None
+                    } else if rel < 0.5 {
+                        Some(GroupDropTarget::BeforeGroup(gid))
+                    } else {
+                        Some(GroupDropTarget::AfterGroup(gid))
+                    }
+                }
+                TabZoneKind::Tab(id, gid, pinned, _) => {
+                    if pinned || gid == Some(dragged_gid) {
+                        return None;
+                    }
+                    if let Some(other_gid) = gid {
+                        Some(if rel < 0.5 { GroupDropTarget::BeforeGroup(other_gid) } else { GroupDropTarget::AfterGroup(other_gid) })
+                    } else {
+                        Some(if rel < 0.5 { GroupDropTarget::BeforeTab(id) } else { GroupDropTarget::AfterTab(id) })
+                    }
+                }
+                TabZoneKind::EmptyStrip => Some(GroupDropTarget::End),
+            }
+        });
+        if next != self.group_drag_target {
+            self.group_drag_target = next;
             cx.notify();
         }
     }
@@ -2621,8 +2772,19 @@ impl AppView {
         cx.notify();
     }
 
+    fn finish_group_drop(&mut self, dragged_gid: u64, cx: &mut Context<Self>) {
+        let Some(target) = self.group_drag_target.take() else {
+            return;
+        };
+        if apply_group_drop(&mut self.tabs, &mut self.tab_groups, &mut self.active_tab, dragged_gid, target) {
+            self.save_session();
+        }
+        cx.notify();
+    }
+
     fn clear_tab_drag(&mut self, cx: &mut Context<Self>) {
-        if self.tab_drag_target.take().is_some() {
+        let cleared = self.tab_drag_target.take().is_some() | self.group_drag_target.take().is_some();
+        if cleared {
             cx.notify();
         }
     }
@@ -2635,6 +2797,7 @@ impl AppView {
         self.tab_drop_zones.borrow_mut().clear();
         let zones = self.tab_drop_zones.clone();
         let drag_target = self.tab_drag_target;
+        let group_drag_target = self.group_drag_target;
 
         let mut strip = div()
             .id("tabs")
@@ -2651,6 +2814,10 @@ impl AppView {
             .on_drop::<DraggedTab>(cx.listener(|this, dragged: &DraggedTab, _, cx| {
                 cx.stop_propagation();
                 this.finish_tab_drop(dragged.id, cx);
+            }))
+            .on_drop::<DraggedGroup>(cx.listener(|this, dragged: &DraggedGroup, _, cx| {
+                cx.stop_propagation();
+                this.finish_group_drop(dragged.id, cx);
             }));
 
         let mut last_group: Option<u64> = None;
@@ -2660,6 +2827,7 @@ impl AppView {
             let route = if active { self.route.clone() } else { self.tabs[i].meta.route.clone() };
             let id = self.tabs[i].id;
             let gid = self.tabs[i].meta.group_id;
+            let is_last_in_group = gid.is_some() && self.tabs.get(i + 1).and_then(|t| t.meta.group_id) != gid;
             let has_custom_title = self.tabs[i].meta.custom_title.is_some();
             let label = Self::tab_label(&self.tabs[i], &route, cx);
             let current_label = label.clone();
@@ -2670,13 +2838,25 @@ impl AppView {
                     if let Some(group) = self.tab_groups.iter().find(|g| g.id == gid).cloned() {
                         let count = self.tabs.iter().filter(|t| t.meta.group_id == Some(gid)).count();
                         let active_in_group = self.tabs.get(self.active_tab).and_then(|t| t.meta.group_id) == Some(gid);
-                        let color = rgb(group.color.rgb());
+                        let color_u32 = group.color.rgb();
+                        let color = rgb(color_u32);
                         let is_drop = drag_target == Some(TabDropTarget::AddToGroup(gid));
+                        let drop_before_grp = drag_target == Some(TabDropTarget::ReorderBeforeGroup(gid))
+                            || group_drag_target == Some(GroupDropTarget::BeforeGroup(gid));
+                        let drop_after_collapsed_grp = group.collapsed
+                            && (drag_target == Some(TabDropTarget::ReorderAfterGroup(gid))
+                                || group_drag_target == Some(GroupDropTarget::AfterGroup(gid)));
                         let zones_b = zones.clone();
                         let badge_text = if group.collapsed {
                             format!("{} ({count})", group.name)
                         } else {
                             group.name.clone()
+                        };
+                        let drag_group_payload = DraggedGroup {
+                            id: gid,
+                            name: SharedString::from(group.name.clone()),
+                            color: color_u32,
+                            count,
                         };
                         strip = strip.child(
                             div()
@@ -2700,12 +2880,18 @@ impl AppView {
                                 .hover(|s| s.opacity(0.9))
                                 .child(
                                     canvas(
-                                        move |b, _, _| zones_b.borrow_mut().push(TabDropZone { kind: TabZoneKind::GroupBadge(gid), bounds: b }),
+                                        move |b, _, _| zones_b.borrow_mut().push(TabDropZone { kind: TabZoneKind::GroupBadge(gid, group.collapsed), bounds: b }),
                                         |_, _, _, _| {},
                                     )
                                     .absolute()
                                     .size_full(),
                                 )
+                                .when(drop_before_grp, |d| {
+                                    d.child(div().absolute().left_0().top_1().bottom_1().w(px(2.)).rounded_full().bg(p.accent))
+                                })
+                                .when(drop_after_collapsed_grp, |d| {
+                                    d.child(div().absolute().right_0().top_1().bottom_1().w(px(2.)).rounded_full().bg(p.accent))
+                                })
                                 .child(div().size(px(8.)).rounded_full().bg(color).flex_none())
                                 .child(
                                     div()
@@ -2716,6 +2902,17 @@ impl AppView {
                                         .child(badge_text),
                                 )
                                 .when(group.collapsed, |d| d.child(icon("chevron-right").size_3().text_color(p.text2)))
+                                .on_drag(drag_group_payload, |dragged, _, _, cx| {
+                                    cx.new(|_| DraggedGroupPreview {
+                                        name: dragged.name.clone(),
+                                        color: dragged.color,
+                                        count: dragged.count,
+                                    })
+                                })
+                                .on_drag_move::<DraggedGroup>(cx.listener(move |this, ev: &DragMoveEvent<DraggedGroup>, _, cx| {
+                                    let dragged_gid = ev.drag(cx).id;
+                                    this.update_group_drag_target(ev.event.position, dragged_gid, cx);
+                                }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_group_collapsed(gid, cx);
                                 }))
@@ -2742,8 +2939,15 @@ impl AppView {
             }
 
             let group_color = gid.and_then(|id| self.tab_groups.iter().find(|g| g.id == id).map(|g| g.color.rgb()));
-            let drop_before = drag_target == Some(TabDropTarget::ReorderBefore(id));
-            let drop_after = drag_target == Some(TabDropTarget::ReorderAfter(id));
+            let drop_before = drag_target == Some(TabDropTarget::ReorderBefore(id))
+                || group_drag_target == Some(GroupDropTarget::BeforeTab(id));
+            let drop_after = drag_target == Some(TabDropTarget::ReorderAfter(id))
+                || group_drag_target == Some(GroupDropTarget::AfterTab(id))
+                || gid.is_some_and(|g| {
+                    is_last_in_group
+                        && (drag_target == Some(TabDropTarget::ReorderAfterGroup(g))
+                            || group_drag_target == Some(GroupDropTarget::AfterGroup(g)))
+                });
             let drop_group = drag_target == Some(TabDropTarget::GroupWithTab(id))
                 || gid.is_some_and(|g| drag_target == Some(TabDropTarget::AddToGroup(g)));
             let zones_t = zones.clone();
@@ -2773,7 +2977,7 @@ impl AppView {
                     .when(drop_group, |d| d.border_1().border_color(p.accent).bg(p.accent.opacity(0.14)))
                     .child(
                         canvas(
-                            move |b, _, _| zones_t.borrow_mut().push(TabDropZone { kind: TabZoneKind::Tab(id, gid, pinned), bounds: b }),
+                            move |b, _, _| zones_t.borrow_mut().push(TabDropZone { kind: TabZoneKind::Tab(id, gid, pinned, is_last_in_group), bounds: b }),
                             |_, _, _, _| {},
                         )
                         .absolute()
@@ -2975,9 +3179,10 @@ impl AppView {
                     .flex_1()
                     .min_w(px(24.))
                     .h_full()
-                    .when(drag_target == Some(TabDropTarget::MoveToEndUngrouped), |d| {
-                        d.border_l_2().border_color(p.accent)
-                    })
+                    .when(
+                        drag_target == Some(TabDropTarget::MoveToEndUngrouped) || group_drag_target == Some(GroupDropTarget::End),
+                        |d| d.border_l_2().border_color(p.accent),
+                    )
                     .child(
                         canvas(
                             move |b, _, _| zones.borrow_mut().push(TabDropZone { kind: TabZoneKind::EmptyStrip, bounds: b }),
@@ -4834,7 +5039,8 @@ impl Render for AppView {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, window, cx| this.forward(window, cx)),
             )
-            .on_drop::<DraggedTab>(cx.listener(|this, _, _, cx| this.clear_tab_drag(cx)));
+            .on_drop::<DraggedTab>(cx.listener(|this, _, _, cx| this.clear_tab_drag(cx)))
+            .on_drop::<DraggedGroup>(cx.listener(|this, _, _, cx| this.clear_tab_drag(cx)));
         if !is_shorts {
             crate::player::shorts_preload::clear();
         }
@@ -5300,6 +5506,40 @@ impl Render for DraggedTabPreview {
     }
 }
 
+struct DraggedGroupPreview {
+    name: SharedString,
+    color: u32,
+    count: usize,
+}
+
+impl Render for DraggedGroupPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let color = rgb(self.color);
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .h(px(26.))
+            .px_2p5()
+            .rounded_lg()
+            .bg(Hsla::from(color).opacity(0.24))
+            .border_1()
+            .border_color(color)
+            .shadow_xl()
+            .opacity(0.95)
+            .child(div().size(px(8.)).rounded_full().bg(color).flex_none())
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .whitespace_nowrap()
+                    .child(format!("{} ({})", self.name, self.count)),
+            )
+    }
+}
+
 struct TabGroupMenu {
     group: TabGroup,
 }
@@ -5499,5 +5739,56 @@ mod tab_group_tests {
         // Clearing custom_title reverts to cached/default resolution
         meta.custom_title = None;
         assert_eq!(meta.resolved_title(&meta.route), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn group_reordering_and_moving_tabs_around_groups() {
+        let mut tabs = vec![
+            mk_tab(1, Some("aaa"), Some("Alpha"), false),
+            mk_tab(2, Some("bbb"), Some("Beta"), false),
+            mk_tab(3, Some("ccc"), Some("Gamma"), false),
+            mk_tab(4, Some("ddd"), Some("Delta"), false),
+        ];
+        let mut groups = Vec::new();
+        let mut active = 0usize;
+        let mut next_gid = 1u64;
+
+        // Group tabs 1 and 2 into Group 1, and tabs 3 and 4 into Group 2.
+        assert!(apply_tab_drop(&mut tabs, &mut groups, &mut active, &mut next_gid, 2, TabDropTarget::GroupWithTab(1)));
+        assert!(apply_tab_drop(&mut tabs, &mut groups, &mut active, &mut next_gid, 4, TabDropTarget::GroupWithTab(3)));
+        let g1 = groups[0].id;
+        let g2 = groups[1].id;
+
+        // Drag Group 2 before Group 1 -> [Group 2 (3, 4), Group 1 (1, 2)]
+        assert!(apply_group_drop(&mut tabs, &mut groups, &mut active, g2, GroupDropTarget::BeforeGroup(g1)));
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 4, 1, 2]);
+        assert_eq!(groups.iter().map(|g| g.id).collect::<Vec<_>>(), vec![g2, g1]);
+
+        // Drag tab 2 out before Group 2 -> [2 (ungrouped), Group 2 (3, 4), Group 1 (1)]
+        assert!(apply_tab_drop(&mut tabs, &mut groups, &mut active, &mut next_gid, 2, TabDropTarget::ReorderBeforeGroup(g2)));
+        assert_eq!(tabs.iter().map(|t| (t.id, t.meta.group_id)).collect::<Vec<_>>(), vec![
+            (2, None),
+            (3, Some(g2)),
+            (4, Some(g2)),
+            (1, Some(g1)),
+        ]);
+
+        // Drag tab 2 behind Group 2 -> [Group 2 (3, 4), 2 (ungrouped), Group 1 (1)]
+        assert!(apply_tab_drop(&mut tabs, &mut groups, &mut active, &mut next_gid, 2, TabDropTarget::ReorderAfterGroup(g2)));
+        assert_eq!(tabs.iter().map(|t| (t.id, t.meta.group_id)).collect::<Vec<_>>(), vec![
+            (3, Some(g2)),
+            (4, Some(g2)),
+            (2, None),
+            (1, Some(g1)),
+        ]);
+
+        // Drag Group 1 before ungrouped tab 2 -> [Group 2 (3, 4), Group 1 (1), 2 (ungrouped)]
+        assert!(apply_group_drop(&mut tabs, &mut groups, &mut active, g1, GroupDropTarget::BeforeTab(2)));
+        assert_eq!(tabs.iter().map(|t| (t.id, t.meta.group_id)).collect::<Vec<_>>(), vec![
+            (3, Some(g2)),
+            (4, Some(g2)),
+            (1, Some(g1)),
+            (2, None),
+        ]);
     }
 }
