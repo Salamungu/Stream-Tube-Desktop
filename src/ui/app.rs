@@ -577,6 +577,7 @@ pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
                 window.focus(&fh, cx);
             }
             a.dialog = Some(d);
+            a.dialog_backdrop_down = false;
             cx.notify();
         });
     }
@@ -1216,6 +1217,7 @@ pub struct AppView {
     sidebar_cache: Option<SidebarData>,
     last_bounds_save: std::time::Instant,
     dialog: Option<Dialog>,
+    dialog_backdrop_down: bool,
     /// the signed-in account's playlists for the Save dialog (None while loading)
     yt_playlists: Option<Vec<PlaylistItem>>,
     yt_playlist_session: Option<std::sync::Arc<()>>,
@@ -1583,6 +1585,7 @@ impl AppView {
             sidebar_cache: None,
             last_bounds_save: std::time::Instant::now(),
             dialog: None,
+            dialog_backdrop_down: false,
             yt_playlists: None,
             yt_playlist_session: None,
             favorite_membership: None,
@@ -4657,9 +4660,14 @@ impl AppView {
                     .justify_center()
                     .bg(hsla(0., 0., 0., 0.5))
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| {
+                        this.dialog_backdrop_down = true;
+                    }))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.dialog = None;
-                        cx.notify();
+                        if std::mem::take(&mut this.dialog_backdrop_down) {
+                            this.dialog = None;
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
@@ -4671,6 +4679,10 @@ impl AppView {
                             .rounded(px(12.))
                             .bg(p.surface2)
                             .shadow_2xl()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.dialog_backdrop_down = false;
+                                cx.stop_propagation();
+                            }))
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(body)
                             // open: fade in while rising a little
