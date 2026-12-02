@@ -3,7 +3,7 @@ use super::*;
 use crate::i18n::{t, tf};
 use crate::api::types::*;
 use crate::store;
-use crate::ui::app::{MenuItem, Route, navigate, open_in_new_tab, open_menu};
+use crate::ui::app::{MenuItem, Route, navigate, open_in_new_tab_with_title, open_menu};
 use crate::ui::widgets::has_text_selection;
 use gpui_kit::component::tooltip::Tooltip;
 use parking_lot::Mutex;
@@ -185,8 +185,9 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     let mut extras = Vec::new();
     {
         let route = if v.is_short { Route::Shorts(Some(v.id.clone())) } else { watch_route(v) };
+        let tab_title = v.title.clone();
         extras.push(MenuItem::new("app-window", t("Open in new tab"), move |window, cx| {
-            crate::ui::app::open_in_new_tab(route.clone(), false, window, cx)
+            crate::ui::app::open_in_new_tab_with_title(route.clone(), Some(tab_title.clone()), false, window, cx)
         }));
     }
     let v1 = v.clone();
@@ -397,12 +398,12 @@ fn video_title(id: impl Into<ElementId>, title: String) -> Stateful<Div> {
         .child(gpui_kit::base::SelectableText::new(id, title))
 }
 
-fn middle_click_tab(route: Route) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+fn middle_click_tab(route: Route, title: String) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     move |event, window, cx| {
         if let ClickEvent::Mouse(click) = event {
             if click.down.button == MouseButton::Middle && click.up.button == MouseButton::Middle {
                 cx.stop_propagation();
-                open_in_new_tab(route.clone(), false, window, cx);
+                open_in_new_tab_with_title(route.clone(), Some(title.clone()), false, window, cx);
             }
         }
     }
@@ -443,7 +444,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
         .gap_3()
         .cursor_pointer()
         .group("card")
-        .on_aux_click(middle_click_tab(route.clone()))
+        .on_aux_click(middle_click_tab(route.clone(), title.clone()))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, MenuExtra::default()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
@@ -531,7 +532,7 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
         .gap_2()
         .cursor_pointer()
         .group("card")
-        .on_aux_click(middle_click_tab(route.clone()))
+        .on_aux_click(middle_click_tab(route.clone(), title.clone()))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, MenuExtra::default()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
@@ -576,7 +577,7 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
         .w_full()
         .cursor_pointer()
         .group("card")
-        .on_aux_click(middle_click_tab(route.clone()))
+        .on_aux_click(middle_click_tab(route.clone(), title.clone()))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, MenuExtra::default()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
@@ -667,7 +668,7 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
         .group("card")
         .when(active, |d| d.bg(p.hover))
         .hover(move |s| s.bg(p.surface))
-        .on_aux_click(middle_click_tab(route.clone()))
+        .on_aux_click(middle_click_tab(route.clone(), title.clone()))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, extra.clone()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {

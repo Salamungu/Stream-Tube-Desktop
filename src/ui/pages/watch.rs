@@ -516,6 +516,12 @@ impl WatchPage {
                         if let (Some(pid), Some(list)) = (this.playlist_id.clone(), w.playlist.as_ref()) {
                             crate::ui::music::note_playlist_title(&pid, &list.title, cx);
                         }
+                        let resolved_title = if s.dearrow_titles {
+                            services::branding_cached(&w.id).flatten().and_then(|b| b.title).unwrap_or_else(|| w.title.clone())
+                        } else {
+                            w.title.clone()
+                        };
+                        crate::ui::app::note_video_title(&w.id, &resolved_title, None, cx);
                         this.info = Load::Ready(w);
                         if has_chat {
                             this.start_chat(cx);

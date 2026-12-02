@@ -479,7 +479,9 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS channel_speed (channel_id TEXT PRIMARY KEY, speed REAL NOT NULL);
-     CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);";
+     CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS tab_groups (id INTEGER PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, collapsed INTEGER NOT NULL, position INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS session_tabs (position INTEGER PRIMARY KEY, route_json TEXT NOT NULL, url TEXT NOT NULL, video_id TEXT, cached_title TEXT, custom_title TEXT, pinned INTEGER NOT NULL, group_id INTEGER);";
 
 /// Opens the database and checks it. A damaged one (its pages no longer agree
 /// with each other, so lookups can return another row's data) is rebuilt from
@@ -612,6 +614,7 @@ fn db() -> &'static Mutex<Connection> {
         conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
         .expect("init db");
         migrate_history_sync(&conn);
+        migrate_session_tabs(&conn);
         // built-in playlists
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM playlists WHERE protected=1", [], |r| r.get(0))
@@ -1691,5 +1694,207 @@ mod progress_queue_tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(read(), Some(77.0));
+    }
+}
+
+// ───────────────────────── tab session persistence ─────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedTabGroup {
+    pub id: u64,
+    pub name: String,
+    pub color: String,
+    pub collapsed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub route_json: String,
+    pub url: String,
+    pub video_id: Option<String>,
+    pub cached_title: Option<String>,
+    pub custom_title: Option<String>,
+    pub pinned: bool,
+    pub group_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TabSession {
+    pub groups: Vec<SavedTabGroup>,
+    pub tabs: Vec<SavedTab>,
+    pub active_tab: usize,
+}
+
+fn migrate_session_tabs(conn: &Connection) {
+    let has_custom_title = conn
+        .prepare("PRAGMA table_info(session_tabs)")
+        .and_then(|mut st| {
+            let cols = st
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|name| name == "custom_title");
+            Ok(cols)
+        })
+        .unwrap_or(false);
+    if !has_custom_title {
+        let _ = conn.execute("ALTER TABLE session_tabs ADD COLUMN custom_title TEXT", []);
+    }
+}
+
+pub fn load_tab_session() -> Option<TabSession> {
+    let conn = db().lock();
+    let has_active: Option<String> = conn
+        .query_row("SELECT value FROM kv WHERE key='session_active_tab'", [], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let groups: Vec<SavedTabGroup> = conn
+        .prepare("SELECT id, name, color, collapsed FROM tab_groups ORDER BY position")
+        .ok()?
+        .query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let collapsed: i64 = r.get(3)?;
+            Ok(SavedTabGroup {
+                id: id.max(0) as u64,
+                name: r.get(1)?,
+                color: r.get(2)?,
+                collapsed: collapsed != 0,
+            })
+        })
+        .ok()?
+        .filter_map(Result::ok)
+        .collect();
+    let tabs: Vec<SavedTab> = conn
+        .prepare("SELECT route_json, url, video_id, cached_title, custom_title, pinned, group_id FROM session_tabs ORDER BY position")
+        .ok()?
+        .query_map([], |r| {
+            let pinned: i64 = r.get(5)?;
+            let group_id: Option<i64> = r.get(6)?;
+            Ok(SavedTab {
+                route_json: r.get(0)?,
+                url: r.get(1)?,
+                video_id: r.get(2)?,
+                cached_title: r.get(3)?,
+                custom_title: r.get(4)?,
+                pinned: pinned != 0,
+                group_id: group_id.filter(|g| *g > 0).map(|g| g as u64),
+            })
+        })
+        .ok()?
+        .filter_map(Result::ok)
+        .collect();
+    if tabs.is_empty() && has_active.is_none() {
+        return None;
+    }
+    let active_tab = has_active.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    Some(TabSession { groups, tabs, active_tab })
+}
+
+pub fn save_tab_session(session: &TabSession) {
+    let mut conn = db().lock();
+    let Ok(tx) = conn.transaction() else { return };
+    if tx.execute("DELETE FROM tab_groups", []).is_err()
+        || tx.execute("DELETE FROM session_tabs", []).is_err()
+    {
+        return;
+    }
+    for (pos, g) in session.groups.iter().enumerate() {
+        if tx
+            .execute(
+                "INSERT INTO tab_groups(id, name, color, collapsed, position) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![g.id as i64, g.name, g.color, if g.collapsed { 1i64 } else { 0 }, pos as i64],
+            )
+            .is_err()
+        {
+            return;
+        }
+    }
+    for (pos, t) in session.tabs.iter().enumerate() {
+        if tx
+            .execute(
+                "INSERT INTO session_tabs(position, route_json, url, video_id, cached_title, custom_title, pinned, group_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    pos as i64,
+                    t.route_json,
+                    t.url,
+                    t.video_id,
+                    t.cached_title,
+                    t.custom_title,
+                    if t.pinned { 1i64 } else { 0 },
+                    t.group_id.map(|g| g as i64),
+                ],
+            )
+            .is_err()
+        {
+            return;
+        }
+    }
+    if tx
+        .execute(
+            "INSERT INTO kv(key, value) VALUES ('session_active_tab', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![session.active_tab.to_string()],
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _ = tx.commit();
+}
+
+#[cfg(test)]
+mod tab_session_tests {
+    use super::*;
+
+    #[test]
+    fn tab_session_round_trips_through_sqlite() {
+        let session = TabSession {
+            groups: vec![SavedTabGroup {
+                id: 7,
+                name: "Music".into(),
+                color: "blue".into(),
+                collapsed: true,
+            }],
+            tabs: vec![
+                SavedTab {
+                    route_json: "{\"Home\":null}".into(),
+                    url: "streamtube://home".into(),
+                    video_id: None,
+                    cached_title: Some("Home".into()),
+                    custom_title: Some("Start".into()),
+                    pinned: true,
+                    group_id: None,
+                },
+                SavedTab {
+                    route_json: "{\"Watch\":{\"id\":\"dQw4w9WgXcQ\",\"playlist\":null,\"start\":42.0}}".into(),
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42".into(),
+                    video_id: Some("dQw4w9WgXcQ".into()),
+                    cached_title: Some("Never Gonna Give You Up".into()),
+                    custom_title: Some("Classic".into()),
+                    pinned: false,
+                    group_id: Some(7),
+                },
+            ],
+            active_tab: 1,
+        };
+        save_tab_session(&session);
+        let loaded = load_tab_session().expect("saved session should load");
+        assert_eq!(loaded, session);
+    }
+
+    #[test]
+    fn migrate_session_tabs_adds_custom_title_without_losing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_tabs (position INTEGER PRIMARY KEY, route_json TEXT NOT NULL, url TEXT NOT NULL, video_id TEXT, cached_title TEXT, pinned INTEGER NOT NULL, group_id INTEGER);
+             INSERT INTO session_tabs(position, route_json, url, video_id, cached_title, pinned, group_id) VALUES (0, '\"Home\"', 'streamtube://home', NULL, 'Home', 0, NULL);",
+        )
+        .unwrap();
+        migrate_session_tabs(&conn);
+        migrate_session_tabs(&conn);
+        let (url, custom): (String, Option<String>) = conn
+            .query_row("SELECT url, custom_title FROM session_tabs WHERE position=0", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(url, "streamtube://home");
+        assert_eq!(custom, None);
     }
 }

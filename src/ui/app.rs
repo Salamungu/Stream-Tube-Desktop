@@ -30,6 +30,43 @@ pub enum Route {
 }
 
 impl Route {
+    pub fn video_id(&self) -> Option<String> {
+        match self {
+            Route::Watch { id, .. } => Some(id.clone()),
+            Route::Shorts(Some(id)) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn to_url(&self) -> String {
+        match self {
+            Route::Home => "streamtube://home".into(),
+            Route::Explore(i) => format!("streamtube://explore/{i}"),
+            Route::Shorts(Some(id)) => format!("https://www.youtube.com/shorts/{id}"),
+            Route::Shorts(None) => "streamtube://shorts".into(),
+            Route::Subscriptions => "streamtube://subscriptions".into(),
+            Route::Channels => "streamtube://channels".into(),
+            Route::History => "streamtube://history".into(),
+            Route::Library => "streamtube://library".into(),
+            Route::LocalPlaylist(id) => format!("streamtube://local-playlist/{id}"),
+            Route::Playlist(id) => format!("https://www.youtube.com/playlist?list={id}"),
+            Route::Search(q) => format!("streamtube://search/{}", crate::api::http::urlencode(q)),
+            Route::Channel(id) => format!("https://www.youtube.com/channel/{id}"),
+            Route::Watch { id, playlist, start } => {
+                let mut url = format!("https://www.youtube.com/watch?v={id}");
+                if let Some(pl) = playlist {
+                    url.push_str(&format!("&list={pl}"));
+                }
+                if let Some(t) = start.filter(|t| *t > 0.0) {
+                    url.push_str(&format!("&t={}", t.floor() as u64));
+                }
+                url
+            }
+            Route::Settings => "streamtube://settings".into(),
+            Route::Downloads => "streamtube://downloads".into(),
+        }
+    }
+
     fn title(&self) -> String {
         match self {
             Route::Home => t("Home").into(),
@@ -202,8 +239,25 @@ pub fn navigate(route: Route, window: &mut Window, cx: &mut App) {
 
 /// Opens a page in a new tab, in the background unless `switch` is set.
 pub fn open_in_new_tab(route: Route, switch: bool, window: &mut Window, cx: &mut App) {
+    open_in_new_tab_with_title(route, None, switch, window, cx);
+}
+
+/// Opens a page in a new tab with an optional pre-known title (e.g. from a video card).
+pub fn open_in_new_tab_with_title(route: Route, title: Option<String>, switch: bool, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| a.new_tab(route, switch, window, cx));
+        app.update(cx, |a, cx| a.new_tab_with_title(route, title, switch, window, cx));
+    }
+}
+
+/// Caches a loaded/resolved video title on any tab showing that video so inactive
+/// or unloaded tabs preserve their title instead of reverting to "Video".
+pub fn note_video_title(video_id: &str, title: &str, window: Option<&mut Window>, cx: &mut App) {
+    let title = title.trim();
+    if video_id.is_empty() || title.is_empty() {
+        return;
+    }
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| a.cache_video_title(video_id, title, window, cx));
     }
 }
 
@@ -383,7 +437,13 @@ pub enum Dialog {
     /// signing in to youtube.com in a browser, so watches reach the account
     WebSignIn,
     SaveToPlaylist(VideoItem),
-    TextPrompt { title: String, placeholder: String, on_submit: Arc<dyn Fn(String, &mut Window, &mut App)> },
+    TextPrompt {
+        title: String,
+        placeholder: String,
+        confirm: String,
+        allow_empty: bool,
+        on_submit: Arc<dyn Fn(String, &mut Window, &mut App)>,
+    },
     Confirm { title: String, body: String, confirm: String, on_confirm: Arc<dyn Fn(&mut Window, &mut App)> },
 }
 
@@ -524,10 +584,46 @@ pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
 
 pub fn prompt_text(title: &str, placeholder: &str, window: &mut Window, cx: &mut App, f: impl Fn(String, &mut Window, &mut App) + 'static) {
     open_dialog(
-        Dialog::TextPrompt { title: title.into(), placeholder: placeholder.into(), on_submit: Arc::new(f) },
+        Dialog::TextPrompt {
+            title: title.into(),
+            placeholder: placeholder.into(),
+            confirm: "Create".into(),
+            allow_empty: false,
+            on_submit: Arc::new(f),
+        },
         window,
         cx,
     );
+}
+
+pub fn prompt_text_with_value(
+    title: &str,
+    placeholder: &str,
+    initial: &str,
+    allow_empty: bool,
+    window: &mut Window,
+    cx: &mut App,
+    f: impl Fn(String, &mut Window, &mut App) + 'static,
+) {
+    open_dialog(
+        Dialog::TextPrompt {
+            title: title.into(),
+            placeholder: placeholder.into(),
+            confirm: "Save".into(),
+            allow_empty,
+            on_submit: Arc::new(f),
+        },
+        window,
+        cx,
+    );
+    if !initial.is_empty() {
+        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+            let initial = initial.to_string();
+            app.update(cx, |a, cx| {
+                a.dialog_input.update(cx, |input, cx| input.set_value(initial, window, cx));
+            });
+        }
+    }
 }
 
 pub fn confirm(title: &str, body: &str, confirm: &str, window: &mut Window, cx: &mut App, f: impl Fn(&mut Window, &mut App) + 'static) {
@@ -540,12 +636,162 @@ pub fn confirm(title: &str, body: &str, confirm: &str, window: &mut Window, cx: 
 
 // ───────────────────────── AppView ─────────────────────────
 
-/// A tab that isn't the one shown. The shown tab lives in AppView's own
-/// route/page/history fields; switching swaps them with one of these.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TabMeta {
+    pub route: Route,
+    pub url: String,
+    pub video_id: Option<String>,
+    pub cached_title: Option<String>,
+    pub custom_title: Option<String>,
+    pub group_id: Option<u64>,
+}
+
+impl TabMeta {
+    fn from_route(route: Route, cached_title: Option<String>, custom_title: Option<String>, group_id: Option<u64>) -> Self {
+        let url = route.to_url();
+        let video_id = route.video_id();
+        Self {
+            route,
+            url,
+            video_id,
+            cached_title: cached_title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+            custom_title: custom_title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+            group_id,
+        }
+    }
+
+    fn set_route(&mut self, route: Route) {
+        let same_video = self.video_id.is_some() && self.video_id == route.video_id();
+        if !same_video && self.route != route {
+            self.cached_title = None;
+        }
+        self.url = route.to_url();
+        self.video_id = route.video_id();
+        self.route = route;
+    }
+
+    fn resolved_title(&self, route: &Route) -> Option<&str> {
+        if let Some(custom) = self.custom_title.as_deref().filter(|s| !s.is_empty()) {
+            return Some(custom);
+        }
+        if let Some(cached) = self.cached_title.as_deref().filter(|s| !s.is_empty()) {
+            if self.route == *route || (self.video_id.is_some() && self.video_id == route.video_id()) {
+                return Some(cached);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabGroupColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Cyan,
+    Blue,
+    Purple,
+    Pink,
+}
+
+impl TabGroupColor {
+    const ALL: [Self; 8] = [
+        Self::Blue,
+        Self::Cyan,
+        Self::Green,
+        Self::Yellow,
+        Self::Orange,
+        Self::Red,
+        Self::Purple,
+        Self::Pink,
+    ];
+
+    fn rgb(self) -> u32 {
+        match self {
+            Self::Red => 0xe5484d,
+            Self::Orange => 0xf76b15,
+            Self::Yellow => 0xe5a000,
+            Self::Green => 0x30a46c,
+            Self::Cyan => 0x00a2c7,
+            Self::Blue => 0x3e63dd,
+            Self::Purple => 0x8e4ec6,
+            Self::Pink => 0xe93d82,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Pink => "pink",
+        }
+    }
+
+    fn from_key(s: &str) -> Self {
+        match s {
+            "red" => Self::Red,
+            "orange" => Self::Orange,
+            "yellow" => Self::Yellow,
+            "green" => Self::Green,
+            "cyan" => Self::Cyan,
+            "purple" => Self::Purple,
+            "pink" => Self::Pink,
+            _ => Self::Blue,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TabGroup {
+    pub id: u64,
+    pub name: String,
+    pub color: TabGroupColor,
+    pub collapsed: bool,
+}
+
+#[derive(Clone)]
+struct DraggedTab {
+    id: u64,
+    label: SharedString,
+    icon: &'static str,
+    group_color: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabDropTarget {
+    ReorderBefore(u64),
+    ReorderAfter(u64),
+    GroupWithTab(u64),
+    AddToGroup(u64),
+    MoveToEndUngrouped,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TabZoneKind {
+    GroupBadge(u64),
+    Tab(u64, Option<u64>, bool),
+    EmptyStrip,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TabDropZone {
+    kind: TabZoneKind,
+    bounds: Bounds<Pixels>,
+}
+
+/// A tab in the tab strip. The active tab's live route/page/history sit in
+/// `AppView`; `meta` stays synced for title display, grouping, and persistence.
 #[derive(Clone)]
 struct Tab {
     id: u64,
-    route: Route,
+    meta: TabMeta,
     /// built the first time the tab is shown, so a video opened in the
     /// background doesn't start playing on its own
     page: Option<AnyView>,
@@ -560,15 +806,168 @@ struct Tab {
 }
 
 impl Tab {
-    fn new(id: u64, route: Route, pinned: bool) -> Self {
+    fn new(id: u64, route: Route, cached_title: Option<String>, pinned: bool) -> Self {
         Self {
-            id, route, pinned,
+            id,
+            meta: TabMeta::from_route(route, cached_title, None, None),
+            pinned,
             page: None,
             history: Vec::new(),
             forward: Vec::new(),
             playback: None,
             player: None,
             last_active: std::time::Instant::now(),
+        }
+    }
+}
+
+fn ensure_group_contiguous(tabs: &mut Vec<Tab>, active_tab: &mut usize, group_id: u64) {
+    let active_id = tabs.get(*active_tab).map(|t| t.id);
+    let Some(first_idx) = tabs.iter().position(|t| t.meta.group_id == Some(group_id)) else {
+        return;
+    };
+    let mut grouped = Vec::new();
+    let mut i = first_idx;
+    while i < tabs.len() {
+        if tabs[i].meta.group_id == Some(group_id) {
+            grouped.push(tabs.remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    for (offset, tab) in grouped.into_iter().enumerate() {
+        tabs.insert(first_idx + offset, tab);
+    }
+    if let Some(id) = active_id {
+        if let Some(idx) = tabs.iter().position(|t| t.id == id) {
+            *active_tab = idx;
+        }
+    }
+}
+
+fn prune_empty_groups(tabs: &[Tab], groups: &mut Vec<TabGroup>) {
+    groups.retain(|g| tabs.iter().any(|t| t.meta.group_id == Some(g.id)));
+}
+
+fn apply_tab_drop(
+    tabs: &mut Vec<Tab>,
+    groups: &mut Vec<TabGroup>,
+    active_tab: &mut usize,
+    next_group_id: &mut u64,
+    dragged_id: u64,
+    target: TabDropTarget,
+) -> bool {
+    let Some(drag_idx) = tabs.iter().position(|t| t.id == dragged_id) else {
+        return false;
+    };
+    let active_id = tabs.get(*active_tab).map(|t| t.id);
+    let drag_pinned = tabs[drag_idx].pinned;
+    let first_unpinned = tabs.iter().position(|t| !t.pinned).unwrap_or(tabs.len());
+
+    let restore_active = |tabs: &[Tab], active_tab: &mut usize| {
+        if let Some(id) = active_id {
+            if let Some(idx) = tabs.iter().position(|t| t.id == id) {
+                *active_tab = idx;
+            }
+        }
+    };
+
+    match target {
+        TabDropTarget::ReorderBefore(target_id) | TabDropTarget::ReorderAfter(target_id) => {
+            if dragged_id == target_id {
+                return false;
+            }
+            let before = matches!(target, TabDropTarget::ReorderBefore(_));
+            let mut dragged = tabs.remove(drag_idx);
+            let Some(target_idx) = tabs.iter().position(|t| t.id == target_id) else {
+                tabs.insert(drag_idx, dragged);
+                return false;
+            };
+            let target_pinned = tabs[target_idx].pinned;
+            let target_group = tabs[target_idx].meta.group_id;
+            let mut insert_at = if before { target_idx } else { target_idx + 1 };
+
+            if drag_pinned {
+                let pinned_end = tabs.iter().position(|t| !t.pinned).unwrap_or(tabs.len());
+                insert_at = insert_at.min(pinned_end);
+                dragged.meta.group_id = None;
+            } else {
+                if target_pinned {
+                    insert_at = tabs.iter().position(|t| !t.pinned).unwrap_or(tabs.len());
+                    dragged.meta.group_id = None;
+                } else {
+                    dragged.meta.group_id = target_group;
+                }
+            }
+            tabs.insert(insert_at, dragged);
+            if let Some(gid) = tabs[insert_at].meta.group_id {
+                ensure_group_contiguous(tabs, active_tab, gid);
+            }
+            prune_empty_groups(tabs, groups);
+            restore_active(tabs, active_tab);
+            true
+        }
+        TabDropTarget::GroupWithTab(target_id) => {
+            if dragged_id == target_id || drag_pinned {
+                return false;
+            }
+            let Some(target_idx) = tabs.iter().position(|t| t.id == target_id) else {
+                return false;
+            };
+            if tabs[target_idx].pinned {
+                return false;
+            }
+            let existing_gid = tabs[target_idx].meta.group_id;
+            let gid = if let Some(gid) = existing_gid {
+                if let Some(g) = groups.iter_mut().find(|g| g.id == gid) {
+                    g.collapsed = false;
+                }
+                gid
+            } else {
+                let gid = *next_group_id;
+                *next_group_id += 1;
+                let color = TabGroupColor::ALL[(gid as usize - 1) % TabGroupColor::ALL.len()];
+                let name = format!("Group {}", groups.len() + 1);
+                groups.push(TabGroup { id: gid, name, color, collapsed: false });
+                tabs[target_idx].meta.group_id = Some(gid);
+                gid
+            };
+            let mut dragged = tabs.remove(drag_idx);
+            dragged.meta.group_id = Some(gid);
+            let insert_at = tabs.iter().position(|t| t.id == target_id).map(|i| i + 1).unwrap_or(tabs.len());
+            tabs.insert(insert_at, dragged);
+            ensure_group_contiguous(tabs, active_tab, gid);
+            prune_empty_groups(tabs, groups);
+            restore_active(tabs, active_tab);
+            true
+        }
+        TabDropTarget::AddToGroup(gid) => {
+            if drag_pinned || !groups.iter().any(|g| g.id == gid) {
+                return false;
+            }
+            let mut dragged = tabs.remove(drag_idx);
+            dragged.meta.group_id = Some(gid);
+            let insert_at = tabs
+                .iter()
+                .rposition(|t| t.meta.group_id == Some(gid))
+                .map(|i| i + 1)
+                .unwrap_or_else(|| first_unpinned.min(tabs.len()));
+            tabs.insert(insert_at, dragged);
+            ensure_group_contiguous(tabs, active_tab, gid);
+            prune_empty_groups(tabs, groups);
+            restore_active(tabs, active_tab);
+            true
+        }
+        TabDropTarget::MoveToEndUngrouped => {
+            if drag_pinned {
+                return false;
+            }
+            let mut dragged = tabs.remove(drag_idx);
+            dragged.meta.group_id = None;
+            tabs.push(dragged);
+            prune_empty_groups(tabs, groups);
+            restore_active(tabs, active_tab);
+            true
         }
     }
 }
@@ -775,11 +1174,15 @@ impl Render for Shell {
 }
 
 pub struct AppView {
-    /// every tab in order; the entry at `active_tab` is a placeholder for the
-    /// tab shown through the fields below
+    /// every tab in order; the entry at `active_tab` mirrors the shown tab's
+    /// metadata while its live page/history live in the fields below
     tabs: Vec<Tab>,
+    tab_groups: Vec<TabGroup>,
     active_tab: usize,
     next_tab_id: u64,
+    next_group_id: u64,
+    tab_drag_target: Option<TabDropTarget>,
+    tab_drop_zones: std::rc::Rc<std::cell::RefCell<Vec<TabDropZone>>>,
     independent_tab_playback: bool,
     pub route: Route,
     /// space is down: released quickly it toggles pause, held it plays at 2x
@@ -843,15 +1246,28 @@ impl AppView {
 
     fn observe_current_player(player: &Entity<Player>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(player, |this: &mut Self, player, cx| {
-            let has_mini_video = Self::mini_video(player.read(cx)).is_some();
+            let title_info = {
+                let r = player.read(cx);
+                let has_mini = Self::mini_video(r).is_some();
+                let vid_title = r.video.as_ref().filter(|v| !v.title.trim().is_empty()).map(|v| (v.id.clone(), v.title.clone()));
+                (has_mini, vid_title)
+            };
+            let mut changed = false;
+            if let Some((vid, title)) = title_info.1 {
+                changed |= this.update_cached_video_title(&vid, &title);
+            }
+            let has_mini_video = title_info.0;
             if has_mini_video != this.had_mini_video {
                 this.had_mini_video = has_mini_video;
                 if !has_mini_video && this.mini_drag.is_some() {
                     this.end_mini_drag(cx);
                     this.mini_dragged = false;
                 } else {
-                    cx.notify();
+                    changed = true;
                 }
+            }
+            if changed {
+                cx.notify();
             }
         })
     }
@@ -900,9 +1316,10 @@ impl AppView {
         subs.push(cx.subscribe_in(&dialog_input, window, |this: &mut Self, state, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 let v = state.read(cx).value().to_string();
-                if let Some(Dialog::TextPrompt { on_submit, .. }) = this.dialog.take() {
-                    if !v.trim().is_empty() {
-                        on_submit(v.trim().to_string(), window, cx);
+                if let Some(Dialog::TextPrompt { allow_empty, on_submit, .. }) = this.dialog.take() {
+                    let trimmed = v.trim();
+                    if allow_empty || !trimmed.is_empty() {
+                        on_submit(trimmed.to_string(), window, cx);
                     }
                 }
                 cx.notify();
@@ -979,6 +1396,9 @@ impl AppView {
         }));
         window.on_window_should_close(cx, |window, cx| {
             crate::save_window_bounds(window, cx);
+            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                app.update(cx, |a, _| a.save_session());
+            }
             if hide_to_tray(window) {
                 return false;
             }
@@ -1004,11 +1424,96 @@ impl AppView {
         cx.set_global(crate::ui::slot::PageClip::default());
         // a YouTube link passed on the command line opens directly
         let arg_route = route_from_link(&std::env::args().nth(1).unwrap_or_default());
-        let start = arg_route.unwrap_or_else(|| match store::settings_snapshot().start_page.as_str() {
+        let default_start = || match store::settings_snapshot().start_page.as_str() {
             "subscriptions" => Route::Subscriptions,
             "history" => Route::History,
             _ => Route::Home,
-        });
+        };
+        let independent_tab_playback = store::settings_snapshot().independent_tab_playback;
+        let mut next_tab_id = 1u64;
+        let mut next_group_id = 1u64;
+        let mut tab_groups: Vec<TabGroup> = Vec::new();
+        let mut tabs: Vec<Tab> = Vec::new();
+        let mut active_tab = 0usize;
+
+        if let Some(saved) = store::load_tab_session() {
+            for g in saved.groups {
+                if g.id > 0 && !tab_groups.iter().any(|x| x.id == g.id) {
+                    next_group_id = next_group_id.max(g.id + 1);
+                    tab_groups.push(TabGroup {
+                        id: g.id,
+                        name: g.name,
+                        color: TabGroupColor::from_key(&g.color),
+                        collapsed: g.collapsed,
+                    });
+                }
+            }
+            for st in saved.tabs.into_iter().take(MAX_TABS) {
+                let route = serde_json::from_str::<Route>(&st.route_json)
+                    .ok()
+                    .or_else(|| route_from_link(&st.url))
+                    .unwrap_or_else(default_start);
+                let mut tab = Tab::new(next_tab_id, route, st.cached_title, st.pinned);
+                tab.meta.custom_title = st.custom_title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+                if !tab.pinned {
+                    tab.meta.group_id = st.group_id.filter(|gid| tab_groups.iter().any(|g| g.id == *gid));
+                }
+                next_tab_id += 1;
+                tabs.push(tab);
+            }
+            if !tabs.is_empty() {
+                active_tab = saved.active_tab.min(tabs.len() - 1);
+                let group_ids: Vec<u64> = tab_groups.iter().map(|g| g.id).collect();
+                for gid in group_ids {
+                    ensure_group_contiguous(&mut tabs, &mut active_tab, gid);
+                }
+                prune_empty_groups(&tabs, &mut tab_groups);
+            }
+        } else {
+            let pinned_routes: Vec<Route> = store::kv_get("pinned_tabs")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for r in pinned_routes.into_iter().take(MAX_TABS.saturating_sub(1)) {
+                tabs.push(Tab::new(next_tab_id, r, None, true));
+                next_tab_id += 1;
+            }
+            active_tab = tabs.len();
+            tabs.push(Tab::new(next_tab_id, default_start(), None, false));
+            next_tab_id += 1;
+        }
+
+        if tabs.is_empty() {
+            tabs.push(Tab::new(next_tab_id, default_start(), None, false));
+            next_tab_id += 1;
+            active_tab = 0;
+        }
+
+        if let Some(link_route) = arg_route {
+            if let Some(existing) = tabs.iter().position(|t| t.meta.route == link_route) {
+                active_tab = existing;
+            } else if tabs.len() < MAX_TABS {
+                active_tab = tabs.len();
+                tabs.push(Tab::new(next_tab_id, link_route, None, false));
+                next_tab_id += 1;
+            } else {
+                let replace_at = tabs.iter().rposition(|t| !t.pinned).unwrap_or(active_tab);
+                tabs[replace_at] = Tab::new(next_tab_id, link_route, None, false);
+                next_tab_id += 1;
+                active_tab = replace_at;
+            }
+        }
+
+        if independent_tab_playback {
+            tabs[active_tab].player = Some(p.clone());
+        }
+        let start = tabs[active_tab].meta.route.clone();
+        let initial_title = tabs[active_tab]
+            .meta
+            .resolved_title(&start)
+            .map(str::to_string)
+            .unwrap_or_else(|| start.title());
+        window.set_window_title(&format!("{initial_title} - Stream Tube"));
+
         crate::perf::mark("app shell");
         let page = build_page(&start, window, cx);
         super::history::refresh_current(cx, false);
@@ -1044,25 +1549,14 @@ impl AppView {
                 .detach();
             }
         }
-        let pinned_routes: Vec<Route> = store::kv_get("pinned_tabs")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let mut tabs: Vec<Tab> = Vec::new();
-        let independent_tab_playback = store::settings_snapshot().independent_tab_playback;
-        let mut next_tab_id = 1u64;
-        for r in pinned_routes.into_iter().take(MAX_TABS.saturating_sub(1)) {
-            tabs.push(Tab::new(next_tab_id, r, true));
-            next_tab_id += 1;
-        }
-        let active_tab = tabs.len();
-        let mut first = Tab::new(next_tab_id, start.clone(), false);
-        if independent_tab_playback { first.player = Some(p.clone()); }
-        tabs.push(first);
-        next_tab_id += 1;
-        Self {
+        let app_view = Self {
             tabs,
+            tab_groups,
             active_tab,
             next_tab_id,
+            next_group_id,
+            tab_drag_target: None,
+            tab_drop_zones: Default::default(),
             independent_tab_playback,
             had_mini_video: false,
             route: start,
@@ -1103,7 +1597,9 @@ impl AppView {
             dl_panel: false,
             space_down: false,
             _subs: subs,
-        }
+        };
+        app_view.save_session();
+        app_view
     }
 
     fn sign_in_pending(&self, attempt: u64) -> bool {
@@ -1604,14 +2100,100 @@ impl AppView {
             self.history.remove(0);
         }
         self.forward.clear();
-        window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
+        self.tabs[self.active_tab].meta.set_route(self.route.clone());
+        self.sync_active_window_title(window);
+        self.save_session();
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     // ───── tabs ─────
 
+    fn sync_active_window_title(&self, window: &mut Window) {
+        let title = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.meta.resolved_title(&self.route))
+            .map(str::to_string)
+            .unwrap_or_else(|| self.route.title());
+        window.set_window_title(&format!("{title} - Stream Tube"));
+    }
+
+    fn update_cached_video_title(&mut self, video_id: &str, title: &str) -> bool {
+        let title = title.trim();
+        if video_id.is_empty() || title.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let matches = if i == self.active_tab {
+                self.route.video_id().as_deref() == Some(video_id)
+            } else {
+                tab.meta.video_id.as_deref() == Some(video_id)
+            };
+            if matches && tab.meta.cached_title.as_deref() != Some(title) {
+                tab.meta.cached_title = Some(title.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_session();
+        }
+        changed
+    }
+
+    fn cache_video_title(&mut self, video_id: &str, title: &str, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.update_cached_video_title(video_id, title) {
+            if let Some(w) = window {
+                self.sync_active_window_title(w);
+            }
+            cx.notify();
+        }
+    }
+
+    fn save_session(&self) {
+        let groups = self
+            .tab_groups
+            .iter()
+            .map(|g| store::SavedTabGroup {
+                id: g.id,
+                name: g.name.clone(),
+                color: g.color.key().to_string(),
+                collapsed: g.collapsed,
+            })
+            .collect();
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut meta = t.meta.clone();
+                if i == self.active_tab && meta.route != self.route {
+                    meta.set_route(self.route.clone());
+                }
+                store::SavedTab {
+                    route_json: serde_json::to_string(&meta.route).unwrap_or_default(),
+                    url: meta.url,
+                    video_id: meta.video_id,
+                    cached_title: meta.cached_title,
+                    custom_title: meta.custom_title,
+                    pinned: t.pinned,
+                    group_id: meta.group_id,
+                }
+            })
+            .collect();
+        store::save_tab_session(&store::TabSession {
+            groups,
+            tabs,
+            active_tab: self.active_tab,
+        });
+    }
+
     pub fn new_tab(&mut self, route: Route, switch: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_tab_with_title(route, None, switch, window, cx);
+    }
+
+    pub fn new_tab_with_title(&mut self, route: Route, title: Option<String>, switch: bool, window: &mut Window, cx: &mut Context<Self>) {
         match &route {
             Route::Channel(id) | Route::Playlist(id) | Route::Watch { id, .. } if id.is_empty() => return,
             _ => {}
@@ -1623,12 +2205,18 @@ impl AppView {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        // right after the current tab, like a browser
-        let at = self.active_tab + 1;
-        self.tabs.insert(at, Tab::new(id, route, false));
+        // Right after the current tab (or right after its group, so groups stay contiguous).
+        let mut at = self.active_tab + 1;
+        if let Some(gid) = self.tabs.get(self.active_tab).and_then(|t| t.meta.group_id) {
+            if let Some(last_in_group) = self.tabs.iter().rposition(|t| t.meta.group_id == Some(gid)) {
+                at = last_in_group + 1;
+            }
+        }
+        self.tabs.insert(at, Tab::new(id, route, title, false));
         if switch {
             self.switch_tab(at, window, cx);
         } else {
+            self.save_session();
             toast(cx, t("Opened in a new tab"));
             cx.notify();
         }
@@ -1643,8 +2231,20 @@ impl AppView {
         crate::ui::image_cache::on_navigate(cx);
         self.drawer_open = false;
         // park the shown tab
+        let live_video_title = match &self.route {
+            Route::Watch { id, .. } => {
+                let pl = player(cx).read(cx);
+                pl.video.as_ref().filter(|v| &v.id == id && !v.title.trim().is_empty()).map(|v| v.title.clone())
+            }
+            _ => None,
+        };
         let cur = &mut self.tabs[self.active_tab];
-        cur.route = self.route.clone();
+        if cur.meta.route != self.route {
+            cur.meta.set_route(self.route.clone());
+        }
+        if let Some(title) = live_video_title {
+            cur.meta.cached_title = Some(title);
+        }
         cur.page = Some(self.page.clone());
         cur.history = std::mem::take(&mut self.history);
         cur.forward = std::mem::take(&mut self.forward);
@@ -1656,7 +2256,7 @@ impl AppView {
             self.space_down = false;
             self.pending_watch_sync = None;
         }
-        cur.playback = match &cur.route {
+        cur.playback = match &cur.meta.route {
             Route::Watch { id, .. } => {
                 let pl = player(cx).read(cx);
                 pl.video.as_ref().filter(|v| &v.id == id).map(|v| (v.id.clone(), pl.queue.clone(), pl.queue_pos, pl.time))
@@ -1669,7 +2269,7 @@ impl AppView {
             self.activate_tab_player(index, cx);
         }
         let next = self.tabs[index].clone();
-        self.route = next.route;
+        self.route = next.meta.route.clone();
         self.history = next.history;
         self.forward = next.forward;
         // a watch page for another video than the one playing is built again,
@@ -1680,6 +2280,7 @@ impl AppView {
             if stale {
                 if let Some(id) = playing.as_ref() {
                     self.route = Route::Watch { id: id.clone(), playlist: None, start: None };
+                    self.tabs[index].meta.set_route(self.route.clone());
                 }
             }
             stale |= matches!(&self.route, Route::Shorts(_)) && playing.is_none();
@@ -1706,7 +2307,8 @@ impl AppView {
         if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
             exit_fullscreen(window, cx);
         }
-        window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
+        self.sync_active_window_title(window);
+        self.save_session();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1732,8 +2334,11 @@ impl AppView {
             let playback = player.read(cx);
             if let Some(video) = &playback.video {
                 let tab = &mut self.tabs[i];
-                if matches!(&tab.route, Route::Watch { id, .. } if id != &video.id) {
-                    tab.route = Route::Watch { id: video.id.clone(), playlist: None, start: None };
+                if matches!(&tab.meta.route, Route::Watch { id, .. } if id != &video.id) {
+                    tab.meta.set_route(Route::Watch { id: video.id.clone(), playlist: None, start: None });
+                }
+                if !video.title.trim().is_empty() && tab.meta.video_id.as_deref() == Some(video.id.as_str()) {
+                    tab.meta.cached_title = Some(video.title.clone());
                 }
                 tab.playback = Some((video.id.clone(), playback.queue.clone(), playback.queue_pos, playback.time));
             }
@@ -1762,6 +2367,8 @@ impl AppView {
         if index < self.active_tab {
             self.active_tab -= 1;
         }
+        prune_empty_groups(&self.tabs, &mut self.tab_groups);
+        self.save_session();
         cx.notify();
     }
 
@@ -1773,8 +2380,11 @@ impl AppView {
         }
     }
 
-    /// A short name for a tab's page.
-    fn tab_label(route: &Route, cx: &App) -> String {
+    /// A short name for a tab's page, resolving custom_title -> cached_title -> default route label.
+    fn tab_label(tab: &Tab, route: &Route, cx: &App) -> String {
+        if let Some(title) = tab.meta.resolved_title(route) {
+            return title.to_string();
+        }
         match route {
             Route::Watch { id, .. } => {
                 let p = player(cx).read(cx);
@@ -1783,6 +2393,26 @@ impl AppView {
             Route::Channel(id) => store::subscriptions().into_iter().find(|s| &s.channel_id == id).map(|s| s.name).unwrap_or_else(|| t("Channel").into()),
             r => r.title(),
         }
+    }
+
+    fn rename_tab(&mut self, tab_id: u64, title: String, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
+        let trimmed = title.trim();
+        let next = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        if self.tabs[idx].meta.custom_title != next {
+            self.tabs[idx].meta.custom_title = next;
+            if idx == self.active_tab {
+                if let Some(w) = window {
+                    self.sync_active_window_title(w);
+                }
+            }
+            self.save_session();
+            cx.notify();
+        }
+    }
+
+    fn reset_tab_name(&mut self, tab_id: u64, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.rename_tab(tab_id, String::new(), window, cx);
     }
 
     fn tab_icon(route: &Route) -> &'static str {
@@ -1800,30 +2430,208 @@ impl AppView {
         }
     }
 
-    fn save_pinned_tabs(&self) {
-        let pinned: Vec<Route> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.pinned)
-            .map(|(i, t)| if i == self.active_tab { self.route.clone() } else { t.route.clone() })
-            .collect();
-        store::kv_set("pinned_tabs", &serde_json::to_string(&pinned).unwrap_or_default());
+    fn toggle_pin_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.tabs.get(index).map(|t| t.id) else { return };
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let mut tab = self.tabs.remove(index);
+        tab.pinned = !tab.pinned;
+        if tab.pinned {
+            tab.meta.group_id = None;
+        }
+        let insert_at = self.tabs.iter().position(|t| !t.pinned).unwrap_or(self.tabs.len());
+        self.tabs.insert(insert_at, tab);
+        if let Some(aid) = active_id {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_tab = pos;
+            }
+        }
+        prune_empty_groups(&self.tabs, &mut self.tab_groups);
+        let _ = id;
+        self.save_session();
+        cx.notify();
     }
 
-    fn toggle_pin_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(index) {
-            tab.pinned = !tab.pinned;
-            self.save_pinned_tabs();
+    fn create_group_for_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() || self.tabs[index].pinned {
+            return;
+        }
+        let gid = self.next_group_id;
+        self.next_group_id += 1;
+        let color = TabGroupColor::ALL[(gid as usize - 1) % TabGroupColor::ALL.len()];
+        let name = format!("Group {}", self.tab_groups.len() + 1);
+        self.tab_groups.push(TabGroup { id: gid, name, color, collapsed: false });
+        self.tabs[index].meta.group_id = Some(gid);
+        ensure_group_contiguous(&mut self.tabs, &mut self.active_tab, gid);
+        prune_empty_groups(&self.tabs, &mut self.tab_groups);
+        self.save_session();
+        cx.notify();
+    }
+
+    fn add_tab_to_group(&mut self, tab_id: u64, gid: u64, cx: &mut Context<Self>) {
+        if apply_tab_drop(
+            &mut self.tabs,
+            &mut self.tab_groups,
+            &mut self.active_tab,
+            &mut self.next_group_id,
+            tab_id,
+            TabDropTarget::AddToGroup(gid),
+        ) {
+            self.save_session();
+            cx.notify();
+        }
+    }
+
+    fn ungroup_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
+        let Some(gid) = self.tabs[idx].meta.group_id else { return };
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let mut tab = self.tabs.remove(idx);
+        tab.meta.group_id = None;
+        let insert_at = self
+            .tabs
+            .iter()
+            .rposition(|t| t.meta.group_id == Some(gid))
+            .map(|i| i + 1)
+            .unwrap_or_else(|| idx.min(self.tabs.len()));
+        self.tabs.insert(insert_at, tab);
+        if let Some(aid) = active_id {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_tab = pos;
+            }
+        }
+        prune_empty_groups(&self.tabs, &mut self.tab_groups);
+        self.save_session();
+        cx.notify();
+    }
+
+    fn toggle_group_collapsed(&mut self, gid: u64, cx: &mut Context<Self>) {
+        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid) {
+            g.collapsed = !g.collapsed;
+            self.save_session();
+            cx.notify();
+        }
+    }
+
+    fn rename_group(&mut self, gid: u64, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid) {
+            g.name = name;
+            self.save_session();
+            cx.notify();
+        }
+    }
+
+    fn recolor_group(&mut self, gid: u64, color: TabGroupColor, cx: &mut Context<Self>) {
+        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid) {
+            g.color = color;
+            self.save_session();
+            cx.notify();
+        }
+    }
+
+    fn ungroup_all(&mut self, gid: u64, cx: &mut Context<Self>) {
+        for t in &mut self.tabs {
+            if t.meta.group_id == Some(gid) {
+                t.meta.group_id = None;
+            }
+        }
+        prune_empty_groups(&self.tabs, &mut self.tab_groups);
+        self.save_session();
+        cx.notify();
+    }
+
+    fn close_group(&mut self, gid: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.meta.group_id == Some(gid) && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            if self.tabs.len() < 2 {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    t.meta.group_id = None;
+                }
+                break;
+            }
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                self.close_tab(idx, window, cx);
+            }
+        }
+        prune_empty_groups(&self.tabs, &mut self.tab_groups);
+        self.save_session();
+        cx.notify();
+    }
+
+    fn update_tab_drag_target(&mut self, pos: Point<Pixels>, dragged_id: u64, cx: &mut Context<Self>) {
+        let next = self.tab_drop_zones.borrow().iter().find_map(|zone| {
+            if !zone.bounds.contains(&pos) {
+                return None;
+            }
+            match zone.kind {
+                TabZoneKind::GroupBadge(gid) => Some(TabDropTarget::AddToGroup(gid)),
+                TabZoneKind::Tab(id, gid, pinned) => {
+                    if id == dragged_id {
+                        return None;
+                    }
+                    let w = f32::from(zone.bounds.size.width).max(1.0);
+                    let rel = (f32::from(pos.x) - f32::from(zone.bounds.origin.x)) / w;
+                    if pinned {
+                        Some(if rel < 0.5 { TabDropTarget::ReorderBefore(id) } else { TabDropTarget::ReorderAfter(id) })
+                    } else if rel < 0.22 {
+                        Some(TabDropTarget::ReorderBefore(id))
+                    } else if rel > 0.78 {
+                        Some(TabDropTarget::ReorderAfter(id))
+                    } else if let Some(g) = gid {
+                        Some(TabDropTarget::AddToGroup(g))
+                    } else {
+                        Some(TabDropTarget::GroupWithTab(id))
+                    }
+                }
+                TabZoneKind::EmptyStrip => Some(TabDropTarget::MoveToEndUngrouped),
+            }
+        });
+        if next != self.tab_drag_target {
+            self.tab_drag_target = next;
+            cx.notify();
+        }
+    }
+
+    fn finish_tab_drop(&mut self, dragged_id: u64, cx: &mut Context<Self>) {
+        let Some(target) = self.tab_drag_target.take() else {
+            return;
+        };
+        if apply_tab_drop(
+            &mut self.tabs,
+            &mut self.tab_groups,
+            &mut self.active_tab,
+            &mut self.next_group_id,
+            dragged_id,
+            target,
+        ) {
+            self.save_session();
+        }
+        cx.notify();
+    }
+
+    fn clear_tab_drag(&mut self, cx: &mut Context<Self>) {
+        if self.tab_drag_target.take().is_some() {
             cx.notify();
         }
     }
 
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.tabs.len() < 2 && !store::settings_snapshot().always_show_tab_bar {
+        if self.tabs.len() < 2 && self.tab_groups.is_empty() && !store::settings_snapshot().always_show_tab_bar {
             return None;
         }
         let p = pal(cx);
+        self.tab_drop_zones.borrow_mut().clear();
+        let zones = self.tab_drop_zones.clone();
+        let drag_target = self.tab_drag_target;
+
         let mut strip = div()
             .id("tabs")
             .flex()
@@ -1835,16 +2643,117 @@ impl AppView {
             .bg(p.bg)
             .border_b_1()
             .border_color(p.border)
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .on_drop::<DraggedTab>(cx.listener(|this, dragged: &DraggedTab, _, cx| {
+                cx.stop_propagation();
+                this.finish_tab_drop(dragged.id, cx);
+            }));
+
+        let mut last_group: Option<u64> = None;
         for i in 0..self.tabs.len() {
             let active = i == self.active_tab;
             let pinned = self.tabs[i].pinned;
-            let route = if active { self.route.clone() } else { self.tabs[i].route.clone() };
+            let route = if active { self.route.clone() } else { self.tabs[i].meta.route.clone() };
             let id = self.tabs[i].id;
-            let label = Self::tab_label(&route, cx);
+            let gid = self.tabs[i].meta.group_id;
+            let has_custom_title = self.tabs[i].meta.custom_title.is_some();
+            let label = Self::tab_label(&self.tabs[i], &route, cx);
+            let current_label = label.clone();
+
+            if gid != last_group {
+                last_group = gid;
+                if let Some(gid) = gid {
+                    if let Some(group) = self.tab_groups.iter().find(|g| g.id == gid).cloned() {
+                        let count = self.tabs.iter().filter(|t| t.meta.group_id == Some(gid)).count();
+                        let active_in_group = self.tabs.get(self.active_tab).and_then(|t| t.meta.group_id) == Some(gid);
+                        let color = rgb(group.color.rgb());
+                        let is_drop = drag_target == Some(TabDropTarget::AddToGroup(gid));
+                        let zones_b = zones.clone();
+                        let badge_text = if group.collapsed {
+                            format!("{} ({count})", group.name)
+                        } else {
+                            group.name.clone()
+                        };
+                        strip = strip.child(
+                            div()
+                                .id(("tab-grp", gid))
+                                .relative()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1p5()
+                                .h(px(26.))
+                                .px_2p5()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(if active_in_group && group.collapsed {
+                                    Hsla::from(color).opacity(0.28)
+                                } else {
+                                    Hsla::from(color).opacity(0.16)
+                                })
+                                .border_1()
+                                .border_color(if is_drop { p.accent } else { Hsla::from(color).opacity(0.5) })
+                                .hover(|s| s.opacity(0.9))
+                                .child(
+                                    canvas(
+                                        move |b, _, _| zones_b.borrow_mut().push(TabDropZone { kind: TabZoneKind::GroupBadge(gid), bounds: b }),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .size_full(),
+                                )
+                                .child(div().size(px(8.)).rounded_full().bg(color).flex_none())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .whitespace_nowrap()
+                                        .child(badge_text),
+                                )
+                                .when(group.collapsed, |d| d.child(icon("chevron-right").size_3().text_color(p.text2)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_group_collapsed(gid, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let Some(grp) = this.tab_groups.iter().find(|g| g.id == gid).cloned() else { return };
+                                        let menu_view = cx.new(|_| TabGroupMenu { group: grp });
+                                        cx.set_global(OpenMenu(Some((ev.position, MenuContent::View(menu_view.into())))));
+                                        let _ = window;
+                                        cx.refresh_windows();
+                                    }),
+                                ),
+                        );
+                    }
+                }
+            }
+
+            if let Some(gid) = gid {
+                if self.tab_groups.iter().any(|g| g.id == gid && g.collapsed) {
+                    continue;
+                }
+            }
+
+            let group_color = gid.and_then(|id| self.tab_groups.iter().find(|g| g.id == id).map(|g| g.color.rgb()));
+            let drop_before = drag_target == Some(TabDropTarget::ReorderBefore(id));
+            let drop_after = drag_target == Some(TabDropTarget::ReorderAfter(id));
+            let drop_group = drag_target == Some(TabDropTarget::GroupWithTab(id))
+                || gid.is_some_and(|g| drag_target == Some(TabDropTarget::AddToGroup(g)));
+            let zones_t = zones.clone();
+            let drag_payload = DraggedTab {
+                id,
+                label: SharedString::from(label.clone()),
+                icon: Self::tab_icon(&route),
+                group_color,
+            };
+
             strip = strip.child(
                 div()
                     .id(("tab", id))
+                    .relative()
                     .flex()
                     .flex_none()
                     .items_center()
@@ -1857,6 +2766,35 @@ impl AppView {
                     .cursor_pointer()
                     .when(active, |d| d.bg(p.surface2))
                     .when(!active, |d| d.hover(|d| d.bg(p.hover)))
+                    .when(drop_group, |d| d.border_1().border_color(p.accent).bg(p.accent.opacity(0.14)))
+                    .child(
+                        canvas(
+                            move |b, _, _| zones_t.borrow_mut().push(TabDropZone { kind: TabZoneKind::Tab(id, gid, pinned), bounds: b }),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .when_some(group_color, |d, c| {
+                        d.child(div().absolute().left_2().right_2().bottom_0().h(px(2.)).rounded_full().bg(rgb(c)))
+                    })
+                    .when(drop_before, |d| {
+                        d.child(div().absolute().left_0().top_1().bottom_1().w(px(2.)).rounded_full().bg(p.accent))
+                    })
+                    .when(drop_after, |d| {
+                        d.child(div().absolute().right_0().top_1().bottom_1().w(px(2.)).rounded_full().bg(p.accent))
+                    })
+                    .on_drag(drag_payload, |dragged, _, _, cx| {
+                        cx.new(|_| DraggedTabPreview {
+                            label: dragged.label.clone(),
+                            icon: dragged.icon,
+                            group_color: dragged.group_color,
+                        })
+                    })
+                    .on_drag_move::<DraggedTab>(cx.listener(move |this, ev: &DragMoveEvent<DraggedTab>, _, cx| {
+                        let dragged_id = ev.drag(cx).id;
+                        this.update_tab_drag_target(ev.event.position, dragged_id, cx);
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
                             this.switch_tab(i, window, cx);
@@ -1876,7 +2814,41 @@ impl AppView {
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             let can_close = !pinned && this.tabs.len() > 1;
-                            let mut items = vec![MenuItem::new(
+                            let initial_label = current_label.clone();
+                            let mut items = vec![
+                                MenuItem::new(
+                                    "wrench",
+                                    t("Rename tab…"),
+                                    move |window, cx| {
+                                        let initial = initial_label.clone();
+                                        prompt_text_with_value(
+                                            "Rename tab",
+                                            "Custom tab name (leave empty to reset)",
+                                            &initial,
+                                            true,
+                                            window,
+                                            cx,
+                                            move |name, window, cx| {
+                                                if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                                    app.update(cx, |a, cx| a.rename_tab(id, name, Some(window), cx));
+                                                }
+                                            },
+                                        );
+                                    },
+                                ),
+                            ];
+                            if has_custom_title {
+                                items.push(MenuItem::new(
+                                    "refresh-cw",
+                                    t("Reset tab name"),
+                                    move |window, cx| {
+                                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                            app.update(cx, |a, cx| a.reset_tab_name(id, Some(window), cx));
+                                        }
+                                    },
+                                ));
+                            }
+                            items.push(MenuItem::new(
                                 "pin",
                                 t(if pinned { "Unpin tab" } else { "Pin tab" }),
                                 move |_, cx| {
@@ -1888,7 +2860,37 @@ impl AppView {
                                         });
                                     }
                                 },
-                            )];
+                            ));
+                            if !pinned {
+                                items.push(MenuItem::new("list-plus", t("Add to new group"), move |_, cx| {
+                                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                        app.update(cx, |a, cx| {
+                                            if let Some(idx) = a.tabs.iter().position(|t| t.id == id) {
+                                                a.create_group_for_tab(idx, cx);
+                                            }
+                                        });
+                                    }
+                                }));
+                                for g in &this.tab_groups {
+                                    if Some(g.id) == gid {
+                                        continue;
+                                    }
+                                    let target_gid = g.id;
+                                    let gname = g.name.clone();
+                                    items.push(MenuItem::new("bookmark", tf!("Add to \"{0}\"", gname), move |_, cx| {
+                                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                            app.update(cx, |a, cx| a.add_tab_to_group(id, target_gid, cx));
+                                        }
+                                    }));
+                                }
+                                if gid.is_some() {
+                                    items.push(MenuItem::new("list-x", t("Remove from group"), move |_, cx| {
+                                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                            app.update(cx, |a, cx| a.ungroup_tab(id, cx));
+                                        }
+                                    }));
+                                }
+                            }
                             if can_close {
                                 items.push(MenuItem::new("x", t("Close tab"), move |window, cx| {
                                     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
@@ -1948,20 +2950,39 @@ impl AppView {
                     }),
             );
         }
-        strip = strip.child(
-            div()
-                .id("tab-new")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(30.))
-                .rounded_lg()
-                .cursor_pointer()
-                .hover(|d| d.bg(p.hover))
-                .child(icon("plus").size_4().text_color(p.text2))
-                .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
-        );
+        strip = strip
+            .child(
+                div()
+                    .id("tab-new")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(30.))
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.hover))
+                    .child(icon("plus").size_4().text_color(p.text2))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(24.))
+                    .h_full()
+                    .when(drag_target == Some(TabDropTarget::MoveToEndUngrouped), |d| {
+                        d.border_l_2().border_color(p.accent)
+                    })
+                    .child(
+                        canvas(
+                            move |b, _, _| zones.borrow_mut().push(TabDropZone { kind: TabZoneKind::EmptyStrip, bounds: b }),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
+            );
         Some(strip.into_any_element())
     }
 
@@ -1981,7 +3002,9 @@ impl AppView {
                     self.page = build_page(&self.route.clone(), window, cx);
                 }
             }
-            window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
+            self.tabs[self.active_tab].meta.set_route(self.route.clone());
+            self.sync_active_window_title(window);
+            self.save_session();
             cx.notify();
         }
     }
@@ -1995,7 +3018,9 @@ impl AppView {
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
                 toggle_fullscreen(window, cx);
             }
-            window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
+            self.tabs[self.active_tab].meta.set_route(self.route.clone());
+            self.sync_active_window_title(window);
+            self.save_session();
             cx.notify();
         }
     }
@@ -3574,7 +4599,7 @@ impl AppView {
                     )
                     .into_any_element()
             }
-            Dialog::TextPrompt { title, .. } => div()
+            Dialog::TextPrompt { title, confirm, .. } => div()
                 .flex()
                 .flex_col()
                 .gap_4()
@@ -3585,11 +4610,12 @@ impl AppView {
                         this.dialog = None;
                         cx.notify();
                     }))).child(
-                        pill("dlg-ok", None, "Create", cx).bg(p.link).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
+                        pill("dlg-ok", None, confirm.clone(), cx).bg(p.link).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
                             let v = this.dialog_input.read(cx).value().to_string();
-                            if let Some(Dialog::TextPrompt { on_submit, .. }) = this.dialog.take() {
-                                if !v.trim().is_empty() {
-                                    on_submit(v.trim().to_string(), window, cx);
+                            if let Some(Dialog::TextPrompt { allow_empty, on_submit, .. }) = this.dialog.take() {
+                                let trimmed = v.trim();
+                                if allow_empty || !trimmed.is_empty() {
+                                    on_submit(trimmed.to_string(), window, cx);
                                 }
                             }
                             cx.notify();
@@ -3739,11 +4765,23 @@ impl Render for AppView {
         if let Some(id) = self.pending_watch_sync.take() {
             if let Route::Watch { id: cur, playlist, .. } = &self.route {
                 if *cur != id {
-                    let r = Route::Watch { id, playlist: playlist.clone(), start: None };
+                    let r = Route::Watch { id: id.clone(), playlist: playlist.clone(), start: None };
                     let page = build_page(&r, window, cx);
                     let old = std::mem::replace(&mut self.route, r);
                     let old_page = std::mem::replace(&mut self.page, page);
                     self.history.push((old, old_page));
+                    self.tabs[self.active_tab].meta.set_route(self.route.clone());
+                    let title = player(cx)
+                        .read(cx)
+                        .video
+                        .as_ref()
+                        .filter(|v| v.id == id && !v.title.trim().is_empty())
+                        .map(|v| v.title.clone());
+                    if let Some(t) = title {
+                        self.tabs[self.active_tab].meta.cached_title = Some(t);
+                    }
+                    self.sync_active_window_title(window);
+                    self.save_session();
                 }
             }
         }
@@ -3781,7 +4819,8 @@ impl Render for AppView {
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, window, cx| this.forward(window, cx)),
-            );
+            )
+            .on_drop::<DraggedTab>(cx.listener(|this, _, _, cx| this.clear_tab_drag(cx)));
         if !is_shorts {
             crate::player::shorts_preload::clear();
         }
@@ -4208,4 +5247,243 @@ fn menu_checkbox(on: bool) -> impl IntoElement {
                 .bg(if on { hsla(0., 0., 1., 1.) } else { hsla(0., 0., 0.75, 1.) })
                 .shadow_sm(),
         )
+}
+
+struct DraggedTabPreview {
+    label: SharedString,
+    icon: &'static str,
+    group_color: Option<u32>,
+}
+
+impl Render for DraggedTabPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(30.))
+            .px_3()
+            .w(px(190.))
+            .rounded_lg()
+            .bg(p.surface2)
+            .border_1()
+            .border_color(self.group_color.map(|c| Hsla::from(rgb(c))).unwrap_or(p.accent))
+            .shadow_xl()
+            .opacity(0.92)
+            .child(icon(self.icon).size_4().text_color(p.accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_sm()
+                    .text_color(p.text)
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+struct TabGroupMenu {
+    group: TabGroup,
+}
+
+impl Render for TabGroupMenu {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let gid = self.group.id;
+        let current_name = self.group.name.clone();
+        let collapsed = self.group.collapsed;
+        let current_color = self.group.color;
+
+        let menu_row = |id: &'static str, ico: &'static str, label: String, on_click: Box<dyn Fn(&mut Window, &mut App)>| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .h_9()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(p.text)
+                .hover(move |s| s.bg(p.hover))
+                .child(icon(ico).size_4().text_color(p.text2))
+                .child(label)
+                .on_click(move |_, window, cx| {
+                    cx.set_global(OpenMenu(None));
+                    on_click(window, cx);
+                    cx.refresh_windows();
+                })
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .min_w(px(230.))
+            .child(menu_row(
+                "grp-collapse",
+                "chevron-right",
+                t(if collapsed { "Expand group" } else { "Collapse group" }).into(),
+                Box::new(move |_, cx| {
+                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                        app.update(cx, |a, cx| a.toggle_group_collapsed(gid, cx));
+                    }
+                }),
+            ))
+            .child(menu_row(
+                "grp-rename",
+                "wrench",
+                t("Rename group").into(),
+                Box::new(move |window, cx| {
+                    let initial = current_name.clone();
+                    prompt_text_with_value("Rename tab group", "Group name", &initial, false, window, cx, move |name, _, cx| {
+                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                            app.update(cx, |a, cx| a.rename_group(gid, name, cx));
+                        }
+                    });
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .px_4()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .children(TabGroupColor::ALL.into_iter().map(|c| {
+                        let selected = c == current_color;
+                        div()
+                            .id(("grp-clr", c as usize))
+                            .size(px(18.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(rgb(c.rgb()))
+                            .when(selected, |d| d.border_2().border_color(white()))
+                            .hover(|s| s.opacity(0.85))
+                            .on_click(move |_, _, cx| {
+                                cx.set_global(OpenMenu(None));
+                                if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                    app.update(cx, |a, cx| a.recolor_group(gid, c, cx));
+                                }
+                            })
+                    })),
+            )
+            .child(menu_row(
+                "grp-ungroup",
+                "list-x",
+                t("Ungroup all").into(),
+                Box::new(move |_, cx| {
+                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                        app.update(cx, |a, cx| a.ungroup_all(gid, cx));
+                    }
+                }),
+            ))
+            .child(menu_row(
+                "grp-close",
+                "x",
+                t("Close group").into(),
+                Box::new(move |window, cx| {
+                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                        app.update(cx, |a, cx| a.close_group(gid, window, cx));
+                    }
+                }),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tab_group_tests {
+    use super::*;
+
+    fn mk_tab(id: u64, vid: Option<&str>, title: Option<&str>, pinned: bool) -> Tab {
+        let route = match vid {
+            Some(v) => Route::Watch { id: v.into(), playlist: None, start: None },
+            None => Route::Home,
+        };
+        Tab::new(id, route, title.map(str::to_string), pinned)
+    }
+
+    #[::core::prelude::v1::test]
+    fn drag_to_create_add_reorder_and_ungroup() {
+        let mut tabs = vec![
+            mk_tab(1, Some("aaa"), Some("Alpha"), false),
+            mk_tab(2, Some("bbb"), Some("Beta"), false),
+            mk_tab(3, Some("ccc"), Some("Gamma"), false),
+        ];
+        let mut groups = Vec::new();
+        let mut active = 0usize;
+        let mut next_gid = 1u64;
+
+        // Drag tab 1 onto ungrouped tab 3 -> creates Group 1 containing 3 and 1 contiguously
+        assert!(apply_tab_drop(&mut tabs, &mut groups, &mut active, &mut next_gid, 1, TabDropTarget::GroupWithTab(3)));
+        assert_eq!(groups.len(), 1);
+        let gid = groups[0].id;
+        assert_eq!(tabs.iter().map(|t| (t.id, t.meta.group_id)).collect::<Vec<_>>(), vec![
+            (2, None),
+            (3, Some(gid)),
+            (1, Some(gid)),
+        ]);
+        assert_eq!(tabs[active].id, 1);
+
+        // Drag tab 2 onto Group 1 badge -> adds 2 into Group 1
+        assert!(apply_tab_drop(&mut tabs, &mut groups, &mut active, &mut next_gid, 2, TabDropTarget::AddToGroup(gid)));
+        assert_eq!(tabs.iter().map(|t| (t.id, t.meta.group_id)).collect::<Vec<_>>(), vec![
+            (3, Some(gid)),
+            (1, Some(gid)),
+            (2, Some(gid)),
+        ]);
+
+        // Drag tab 1 out to empty strip -> ungroups tab 1 and moves it to end
+        assert!(apply_tab_drop(&mut tabs, &mut groups, &mut active, &mut next_gid, 1, TabDropTarget::MoveToEndUngrouped));
+        assert_eq!(tabs.iter().map(|t| (t.id, t.meta.group_id)).collect::<Vec<_>>(), vec![
+            (3, Some(gid)),
+            (2, Some(gid)),
+            (1, None),
+        ]);
+        assert_eq!(tabs[active].id, 1);
+
+        // Reorder tab 1 before tab 3 (which is in Group 1) -> joins Group 1 before tab 3
+        assert!(apply_tab_drop(&mut tabs, &mut groups, &mut active, &mut next_gid, 1, TabDropTarget::ReorderBefore(3)));
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 3, 2]);
+        assert!(tabs.iter().all(|t| t.meta.group_id == Some(gid)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tab_meta_tracks_url_video_id_and_cached_title() {
+        let mut meta = TabMeta::from_route(
+            Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: Some("PL1".into()), start: Some(15.0) },
+            Some("Never Gonna Give You Up".into()),
+            None,
+            None,
+        );
+        assert_eq!(meta.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(meta.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1&t=15");
+        assert_eq!(meta.cached_title.as_deref(), Some("Never Gonna Give You Up"));
+        assert_eq!(meta.resolved_title(&meta.route), Some("Never Gonna Give You Up"));
+
+        // Custom title takes precedence over cached_title and survives route/cached updates
+        meta.custom_title = Some("My Custom Name".into());
+        assert_eq!(meta.resolved_title(&meta.route), Some("My Custom Name"));
+
+        // Updating timestamp on the same video keeps both cached and custom titles
+        meta.set_route(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(30.0) });
+        assert_eq!(meta.cached_title.as_deref(), Some("Never Gonna Give You Up"));
+        assert_eq!(meta.resolved_title(&meta.route), Some("My Custom Name"));
+
+        // Navigating to a different video clears stale cached_title while keeping custom_title
+        meta.set_route(Route::Watch { id: "other123".into(), playlist: None, start: None });
+        assert_eq!(meta.cached_title, None);
+        assert_eq!(meta.resolved_title(&meta.route), Some("My Custom Name"));
+
+        // Clearing custom_title reverts to cached/default resolution
+        meta.custom_title = None;
+        assert_eq!(meta.resolved_title(&meta.route), None);
+    }
 }
