@@ -1263,12 +1263,16 @@ impl SettingsPage {
                     Status::Idle => t("Pre-releases included").to_string(),
                     Status::Checking => t("Checking…").to_string(),
                     Status::UpToDate => t("You have the latest version").to_string(),
-                    Status::Available(r) => tf!("{0} is available", r.name),
-                    Status::Downloading(_, f) => tf!("Downloading… {0}%", format_args!("{:.0}", f * 100.0)),
+                    Status::Available(r) => crate::updater::banner_text(r),
                     Status::Error(e) => tf!("Could not check: {0}", e),
                 };
                 let btn = match &status {
-                    Status::Available(_) => pill("upd-show", Some("download"), "Update", cx).on_click(|_, window, cx| crate::ui::app::open_dialog(crate::ui::app::Dialog::Update, window, cx)),
+                    Status::Available(r) => {
+                        let r = r.clone();
+                        pill("upd-show", Some("external-link"), "Release notes", cx).on_click(move |_, _, _| {
+                            crate::updater::open_release_notes(&r);
+                        })
+                    }
                     _ => pill("upd-check", Some("refresh-cw"), "Check for updates", cx).on_click(|_, _, cx| crate::updater::check_now(true, cx)),
                 };
                 row("Updates", &text, btn, cx)
