@@ -1319,7 +1319,8 @@ impl AppView {
                 if let Some(Dialog::TextPrompt { allow_empty, on_submit, .. }) = this.dialog.take() {
                     let trimmed = v.trim();
                     if allow_empty || !trimmed.is_empty() {
-                        on_submit(trimmed.to_string(), window, cx);
+                        let submitted = trimmed.to_string();
+                        window.defer(cx, move |window, cx| on_submit(submitted, window, cx));
                     }
                 }
                 cx.notify();
@@ -4615,7 +4616,8 @@ impl AppView {
                             if let Some(Dialog::TextPrompt { allow_empty, on_submit, .. }) = this.dialog.take() {
                                 let trimmed = v.trim();
                                 if allow_empty || !trimmed.is_empty() {
-                                    on_submit(trimmed.to_string(), window, cx);
+                                    let submitted = trimmed.to_string();
+                                    window.defer(cx, move |window, cx| on_submit(submitted, window, cx));
                                 }
                             }
                             cx.notify();
@@ -4636,7 +4638,7 @@ impl AppView {
                     }))).child(
                         pill("dlg-ok", None, confirm.clone(), cx).bg(rgb(0xcc0000)).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
                             if let Some(Dialog::Confirm { on_confirm, .. }) = this.dialog.take() {
-                                on_confirm(window, cx);
+                                window.defer(cx, move |window, cx| on_confirm(window, cx));
                             }
                             cx.notify();
                         })),
